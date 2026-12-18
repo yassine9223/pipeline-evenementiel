@@ -22,13 +22,7 @@
 
 | Login GitHub | Rôle(s) | Prénom Nom |
 |---|---|---|
-| @LOGIN_INFRA | Plateforme | <nom prénom> |
-
-### Rôle 4 — CI & Ops
-
-| Login GitHub | Rôle(s) | Prénom Nom |
-|---|---|---|
-| @LOGIN_OPS | CI & Ops | <nom prénom> |
+| @yassine9223 | Plateforme, CI & Ops | Yassine OUBELLA |
 
 <!--
 Règles :
