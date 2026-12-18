@@ -28,7 +28,7 @@
 
 | Login GitHub | Rôle(s) | Prénom Nom |
 |---|---|---|
-| @LOGIN_OPS | CI & Ops | <nom prénom> |
+| @yassine9223 | CI & Ops | Yassine OUBELLA |
 
 <!--
 Règles :
