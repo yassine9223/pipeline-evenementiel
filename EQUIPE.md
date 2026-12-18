@@ -16,7 +16,7 @@
 
 | Login GitHub | Rôle(s) | Prénom Nom |
 |---|---|---|
-| @LOGIN_WORKER | Worker | <nom prénom> |
+| @rub3nvb | Worker | Ruben PISSEAU VAN BERGEN |
 
 ### Rôle 3 — Plateforme
 
