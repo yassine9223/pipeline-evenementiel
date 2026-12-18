@@ -1,0 +1,103 @@
+# Après chaque changement de main, vérifie qu'il est passé par une PR approuvée par un
+# coéquipier, avec le check `hygiene` vert. Sinon, main est mal protégée (ou la protection
+# a été contournée) : une issue d'alerte l'explique à l'équipe, avec la marche à suivre.
+# Ce n'est pas un check : rien n'est bloqué, le problème est rendu visible.
+# Propriétaire : rôle CI & Ops (voir .github/CODEOWNERS)
+name: main-guard
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  checks: read
+  issues: write
+  pull-requests: write
+
+jobs:
+  guard:
+    # pas à la création du dépôt (« Use this template »), ni dans le modèle lui-même
+    if: ${{ !github.event.created && !github.event.repository.is_template }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Changement de main passé par une PR relue et verte
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          # PR mergée qui a produit ce commit (l'association peut mettre quelques secondes)
+          pr=""
+          for _ in 1 2 3; do
+            pr=$(gh api "repos/$REPO/commits/$SHA/pulls" \
+              --jq '[.[] | select(.merged_at != null and .base.ref == "main")][0].number // empty')
+            [ -n "$pr" ] && break
+            sleep 10
+          done
+
+          problems=()
+          if [ -z "$pr" ]; then
+            problems+=("le commit $SHA a été **poussé directement sur \`main\`**, sans Pull Request")
+          else
+            author=$(gh api "repos/$REPO/pulls/$pr" --jq .user.login)
+            head=$(gh api "repos/$REPO/pulls/$pr" --jq .head.sha)
+            approvals=$(gh api "repos/$REPO/pulls/$pr/reviews" --paginate \
+              --jq "[.[] | select(.state == \"APPROVED\" and .user.login != \"$author\")] | length" \
+              | awk '{s += $1} END {print s + 0}')
+            [ "$approvals" -gt 0 ] || problems+=("la PR #$pr a été mergée **sans l'approbation d'un coéquipier**")
+            hygiene=$(gh api "repos/$REPO/commits/$head/check-runs?check_name=hygiene" \
+              --jq '[.check_runs[]] | sort_by(.started_at) | last | (.conclusion // .status // "absent")')
+            [ "$hygiene" = success ] ||
+              problems+=("la PR #$pr a été mergée avec le check \`hygiene\` **${hygiene:-absent}** (au lieu de *success*)")
+          fi
+
+          if [ ${#problems[@]} -eq 0 ]; then
+            echo "✅ PR #$pr : approuvée par un coéquipier, hygiene vert"
+            exit 0
+          fi
+          for p in "${problems[@]}"; do echo "::warning::$p"; done
+
+          what=$(printf -- '- %s\n' "${problems[@]}")
+          body=$(cat <<EOF
+          ## Ce qui s'est passé
+
+          $what
+
+          Une protection de \`main\` correcte l'aurait refusé. Soit elle n'est pas en place, soit quelqu'un l'a
+          contournée (case *« Merge without waiting for requirements to be met »* ou \`gh pr merge --admin\`).
+          Ces merges sont visibles dans l'historique et comptent dans la note (README, *Règles du jeu*, règle 3).
+
+          ## Que faire (rôle CI & Ops)
+
+          1. Vérifier la protection : 🌐 *Settings → Branches*. Il faut une règle sur \`main\` avec
+             *Require a pull request* (1 approbation) et *Require status checks* → \`hygiene\`
+             (et \`ci-ok\` à partir de la séquence 2).
+          2. Si elle manque, la créer : README, séquence 0.1, étape 3.
+          3. Si elle existe, quelqu'un l'a contournée : en parler à l'équipe. Ne jamais cocher la case
+             de contournement ni utiliser \`--admin\`.
+          4. Ne pas annuler le merge. Pour une PR mergée sans relecture, un coéquipier la relit après coup
+             et laisse son avis en commentaire sur la PR.
+
+          Fermez cette issue quand la protection est en place.
+          EOF
+          )
+
+          # Aucune issue encore : ne pas prendre le n° 1, réservé à « Constituer l'équipe » (README 0.1)
+          if [ -z "$(gh issue list -R "$REPO" --state all -L 1 --json number --jq '.[].number')" ]; then
+            echo "::warning::Pas d'issue d'alerte : l'issue n° 1 doit rester « Constituer l'équipe »"
+            exit 0
+          fi
+          title="⚠️ main mal protégée : merge sans relecture ou avec hygiene rouge"
+          issue=$(gh issue list -R "$REPO" --state open --search "\"main mal protégée\" in:title" \
+            --json number --jq '.[0].number // empty')
+          if [ -n "$issue" ]; then
+            gh issue comment "$issue" -R "$REPO" --body "$body"
+          else
+            gh issue create -R "$REPO" --title "$title" --body "$body"
+          fi
+          if [ -n "$pr" ]; then
+            gh pr comment "$pr" -R "$REPO" \
+              --body "⚠️ Mergée sans relecture d'un coéquipier ou avec \`hygiene\` rouge : voir l'issue « main mal protégée »." ||
+              true
+          fi
