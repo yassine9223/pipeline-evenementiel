@@ -2,6 +2,8 @@
 
 ## Rôle(s)
 
+Plateforme (infrastructure) : `infra/`, `compose.yml`, `stack.yml`
+
 CI & Ops (chaîne de livraison et supervision) : `.github/workflows/`, `observability/`
 
 ## Ce que j'ai livré

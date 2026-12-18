@@ -13,9 +13,9 @@
 /worker/                 @LOGIN_WORKER
 
 # Rôle 3 — Plateforme
-/infra/                  @LOGIN_INFRA
-/compose.yml             @LOGIN_INFRA
-/stack.yml               @LOGIN_INFRA
+/infra/                  @yassine9223
+/compose.yml             @yassine9223
+/stack.yml               @yassine9223
 
 # Rôle 4 — CI & Ops
 /.github/workflows/      @yassine9223
