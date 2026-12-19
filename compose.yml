@@ -11,19 +11,29 @@ x-aws-env: &aws-env
   QUEUE_NAME: jobs
   TABLE_NAME: results
 
-# TODO(infra): durcir api et worker avec cette ancre (à fusionner avec `<<: *hardening`) :
-#   user "10001", cap_drop [ALL], read_only true + tmpfs /tmp, security_opt no-new-privileges:true
-x-hardening: &hardening {}
+# Durcissement commun à api et worker (fusionné avec `<<: *hardening`) :
+# utilisateur non-root, aucune capability, système de fichiers en lecture seule.
+x-hardening: &hardening
+  user: "10001"
+  cap_drop: [ALL]
+  read_only: true
+  tmpfs:
+    - /tmp
+  security_opt:
+    - no-new-privileges:true
 
 services:
   floci:
     image: floci/floci:2.6.0
     environment:
       FLOCI_HOSTNAME: floci             # sinon les QueueUrl SQS pointent vers localhost
-      # TODO(infra): activer la persistance (FLOCI_STORAGE_MODE, FLOCI_STORAGE_PERSISTENT_PATH)
+      FLOCI_STORAGE_MODE: persistent    # les données survivent à `docker compose down` (sans -v)
+      FLOCI_STORAGE_PERSISTENT_PATH: /app/data
     ports:
       - "127.0.0.1:4566:4566"          # pratique pour déboguer avec `aws --endpoint-url`
-    # TODO(infra): monter le named volume floci-data et n'attacher Floci qu'au réseau back
+    volumes:
+      - floci-data:/app/data
+    networks: [back]                    # jamais sur front : seuls api et worker lui parlent
     # healthcheck : fourni par l'image Floci (GET /_floci/init)
 
   init:
@@ -32,6 +42,7 @@ services:
     environment: *aws-env
     volumes:
       - ./infra/init:/init:ro
+    networks: [back]
     depends_on:
       floci:
         condition: service_healthy
@@ -50,7 +61,7 @@ services:
     depends_on:
       init:
         condition: service_completed_successfully
-    # TODO(infra): l'API parle aux clients (front) ET à Floci (back)
+    networks: [front, back]             # parle aux clients (front) ET à Floci (back)
 
   worker:
     build: ./worker
@@ -61,12 +72,14 @@ services:
     depends_on:
       init:
         condition: service_completed_successfully
-    # TODO(infra): le worker ne doit être joignable QUE depuis le réseau back
+    networks: [back]                    # joignable uniquement depuis back
 
   prometheus:
     image: prom/prometheus:v3.16.0
     volumes:
       - ./observability/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    networks: [front, back]             # scrape api/worker (back), lu par Grafana (front)
     ports:
       - "9090:9090"
 
@@ -80,9 +93,17 @@ services:
     volumes:
       - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
       - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    networks: [front]
     ports:
       - "3000:3000"
     depends_on: [prometheus]
 
-# TODO(infra): déclarer les réseaux front et back, et les named volumes
-#   floci-data, prometheus-data, grafana-data.
+networks:
+  front:                                # exposé aux utilisateurs : api, prometheus, grafana
+  back:                                 # interne : floci, init, api, worker, prometheus
+
+volumes:
+  floci-data:
+  prometheus-data:
+  grafana-data:
