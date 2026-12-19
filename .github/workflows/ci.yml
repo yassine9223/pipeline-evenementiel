@@ -81,28 +81,151 @@ jobs:
       - run: pip install -r ${{ matrix.component }}/requirements-dev.txt
       - run: pytest -q ${{ matrix.component }}/tests
 
-  # TODO(ops): ajouter les jobs suivants (voir README, séquence 2) :
-  #   build : matrix [api, worker], docker/build-push-action avec cache GHA,
-  #           export de l'image en tarball (outputs: type=docker,dest=...) + upload-artifact ;
-  #   scan  : Trivy sur chaque tarball (aquasecurity/trivy-action, version épinglée),
-  #           rapport SARIF publié dans l'onglet Security, puis scan bloquant
-  #           severity CRITICAL, ignore-unfixed, exit-code 1 ;
-  #   e2e   : docker compose up -d --build --wait, tests/e2e.sh, logs si échec, down -v ;
-  #   push  : uniquement sur main (et tags v*), après e2e : ghcr.io/<owner>/<repo>/api et /worker,
-  #           tags sha-<court> et latest (semver sur tag v*) via docker/metadata-action.
-  #   Doc : https://docs.docker.com/build/ci/github-actions/
-  #   Chaque nouveau job dépend (directement ou non) de lint / unit-tests : il est donc sauté avec
-  #   eux sur une PR équipe/doc. Ajoutez-le aussi dans les needs de ci-ok.
+  # Construit chaque image une seule fois : le même tarball est scanné, testé en e2e puis poussé.
+  build:
+    needs: [lint, unit-tests]
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        component: [api, worker]
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: docker/setup-buildx-action@v4.4.1
+      - name: Build ${{ matrix.component }} (cache GitHub Actions)
+        uses: docker/build-push-action@v7.4.0
+        with:
+          context: ${{ matrix.component }}
+          build-args: APP_VERSION=sha-${{ github.sha }}
+          tags: localhost:5000/pipeline-${{ matrix.component }}:ci
+          cache-from: type=gha,scope=${{ matrix.component }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.component }}
+          outputs: type=docker,dest=${{ runner.temp }}/${{ matrix.component }}.tar
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: image-${{ matrix.component }}
+          path: ${{ runner.temp }}/${{ matrix.component }}.tar
+          retention-days: 3
+
+  scan:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      security-events: write  # publication du SARIF dans l'onglet Security
+    strategy:
+      fail-fast: false
+      matrix:
+        component: [api, worker]
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: image-${{ matrix.component }}
+          path: ${{ runner.temp }}
+      - name: Trivy, rapport complet (SARIF)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          input: ${{ runner.temp }}/${{ matrix.component }}.tar
+          format: sarif
+          output: trivy-${{ matrix.component }}.sarif
+          severity: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
+          exit-code: "0"
+      - name: Publier le SARIF dans l'onglet Security
+        if: always()
+        uses: github/codeql-action/upload-sarif@v4.39.7
+        with:
+          sarif_file: trivy-${{ matrix.component }}.sarif
+          category: trivy-${{ matrix.component }}
+      - name: Trivy bloquant (CRITICAL corrigeables)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          input: ${{ runner.temp }}/${{ matrix.component }}.tar
+          format: table
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+          skip-setup-trivy: true
+
+  # Lance toute la stack avec les images construites (et scannées) plus haut.
+  e2e:
+    needs: scan
+    runs-on: ubuntu-24.04
+    env:
+      TAG: ci
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: image-*
+          path: ${{ runner.temp }}/images
+          merge-multiple: true
+      - name: Charger les images
+        run: for f in "$RUNNER_TEMP"/images/*.tar; do docker load -i "$f"; done
+      - name: Démarrer la stack (docker compose)
+        run: docker compose up -d --no-build --wait --wait-timeout 180
+      - name: Test de bout en bout
+        run: tests/e2e.sh
+      - name: Logs en cas d'échec
+        if: failure()
+        run: docker compose ps -a && docker compose logs --no-color
+      - name: Nettoyage
+        if: always()
+        run: docker compose down -v
+
+  # Publication sur GHCR : uniquement sur main et sur les tags v*, après un e2e vert.
+  push:
+    needs: e2e
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        component: [api, worker]
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: image-${{ matrix.component }}
+          path: ${{ runner.temp }}
+      - id: meta
+        uses: docker/metadata-action@v6.2.0
+        with:
+          images: ghcr.io/${{ github.repository }}/${{ matrix.component }}
+          tags: |
+            type=sha,prefix=sha-
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+      - uses: docker/login-action@v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Taguer et pousser
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+          SRC: localhost:5000/pipeline-${{ matrix.component }}:ci
+        run: |
+          docker load -i "$RUNNER_TEMP/${{ matrix.component }}.tar"
+          for t in $TAGS; do
+            t=${t,,}   # GHCR exige des noms en minuscules
+            docker tag "$SRC" "$t" && docker push "$t"
+          done
 
   # Job unique à rendre obligatoire dans la protection de main (séquence 2).
   ci-ok:
     if: always()
-    needs: [changes, lint, unit-tests]
+    needs: [changes, lint, unit-tests, build, scan, e2e, push]
     runs-on: ubuntu-24.04
     steps:
       - name: Tous les jobs requis sont verts
         env:
-          RESULTS: ${{ join(needs.*.result, ' ') }}
+          # push est volontairement sauté hors de main et des tags : il n'est pas exigé ici
+          RESULTS: >-
+            ${{ needs.lint.result }} ${{ needs.unit-tests.result }} ${{ needs.build.result }}
+            ${{ needs.scan.result }} ${{ needs.e2e.result }}
+          PUSH: ${{ needs.push.result }}
           CHANGES: ${{ needs.changes.result }}
           CODE: ${{ needs.changes.outputs.code }}
         run: |
@@ -113,3 +236,4 @@ jobs:
             exit 0
           fi
           for r in $RESULTS; do [ "$r" = "success" ] || exit 1; done
+          [ "$PUSH" = success ] || [ "$PUSH" = skipped ] || exit 1
