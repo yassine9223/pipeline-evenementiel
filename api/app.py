@@ -11,6 +11,7 @@ from decimal import Decimal
 
 import boto3
 from botocore.config import Config
+from botocore.exceptions import BotoCoreError, ClientError
 from flask import Flask, Response, jsonify, request
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
 from werkzeug.utils import secure_filename
@@ -25,10 +26,16 @@ app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 * 1024  # 10 Mo max par fichier
 
 # --- Métriques Prometheus -----------------------------------------------------
-# TODO(api): déclarer les 3 métriques du contrat : un Counter `uploads_total`,
-#   un Counter `http_requests_total` avec les labels `route` et `code`,
-#   un Histogram `upload_bytes` (buckets adaptés à des fichiers de 100 o à 10 Mo).
-#   Doc : https://prometheus.github.io/client_python/instrumenting/
+# Noms et types fixés par docs/CONTRAT.md (le dashboard Grafana les utilise tels quels).
+UPLOADS = Counter("uploads_total", "Fichiers déposés avec succès (job publié dans SQS)")
+HTTP_REQUESTS = Counter("http_requests_total", "Requêtes HTTP traitées par l'API", ["route", "code"])
+UPLOAD_BYTES = Histogram(
+    "upload_bytes",
+    "Taille des fichiers déposés, en octets",
+    buckets=(100, 1_000, 10_000, 100_000, 1_000_000, 10 * 1024 * 1024),  # de 100 o à 10 Mo
+)
+
+AWS_ERRORS = (BotoCoreError, ClientError)  # Floci injoignable, ressource absente, timeout…
 
 
 def read_secret(name, env_var):
@@ -58,15 +65,36 @@ def to_json(item):
     return {k: int(v) if isinstance(v, Decimal) else v for k, v in item.items()}
 
 
-# TODO(api): compter chaque requête dans HTTP_REQUESTS avec un hook `@app.after_request`
-#   (route = request.url_rule.rule, ou "unknown" ; code = str(response.status_code)).
+@app.after_request
+def count_request(response):
+    # Le label `route` reprend le modèle de la route (/status/<job_id>) et non l'URL réelle :
+    # sinon chaque job_id créerait une nouvelle série Prometheus.
+    route = request.url_rule.rule if request.url_rule else "unknown"
+    HTTP_REQUESTS.labels(route=route, code=str(response.status_code)).inc()
+    return response
+
+
+@app.errorhandler(413)
+def file_too_large(_err):
+    return jsonify(error="fichier trop volumineux (10 Mo max)"), 413
+
+
+@app.errorhandler(BotoCoreError)
+@app.errorhandler(ClientError)
+def storage_unavailable(err):
+    # Floci (S3, DynamoDB ou SQS) ne répond pas : 503 explicite plutôt qu'une erreur 500.
+    app.logger.warning("stockage indisponible : %s", err)
+    return jsonify(error="stockage indisponible, réessayez plus tard"), 503
 
 
 @app.get("/healthz")
 def healthz():
-    # TODO(api): vérifier que Floci est joignable (ex. head_bucket sur le bucket) ;
-    #   200 {"status": "ok", "version": APP_VERSION} sinon 503 {"status": "error"}.
-    return jsonify(status="à implémenter", version=APP_VERSION), 501
+    try:
+        aws("s3").head_bucket(Bucket=BUCKET_NAME)  # Floci répond ET le bucket existe
+    except AWS_ERRORS as err:
+        app.logger.warning("healthz : Floci injoignable : %s", err)
+        return jsonify(status="error"), 503
+    return jsonify(status="ok", version=APP_VERSION)
 
 
 @app.post("/upload")
@@ -80,21 +108,34 @@ def upload():
     key = f"{job_id}/{filename}"
     now = datetime.now(UTC).isoformat()
 
-    # TODO(api): en respectant docs/CONTRAT.md, dans CET ORDRE :
-    #   1. déposer `data` dans S3 (put_object) sous la clé `key` ;
-    #   2. écrire l'item {job_id, status: "PENDING", filename, submitted_at} dans DynamoDB ;
-    #   3. publier le message JSON du contrat dans la queue SQS (get_queue_url puis send_message) ;
-    #   4. incrémenter UPLOADS, observer len(data) dans UPLOAD_BYTES ;
-    #   5. répondre 202 {"job_id": ...}.
-    #   Doc boto3 : https://boto3.amazonaws.com/v1/documentation/api/latest/reference/services/sqs.html
-    return jsonify(error="à implémenter"), 501
+    # Ordre imposé par le contrat : S3 → DynamoDB → SQS.
+    # 1. Le fichier d'abord : quand le worker lira le message, l'objet existera déjà.
+    aws("s3").put_object(Bucket=BUCKET_NAME, Key=key, Body=data)
+
+    # 2. L'item PENDING avant le message : /status répond tout de suite, et le worker
+    #    ne peut pas passer l'item à DONE avant qu'il existe (sinon PENDING écraserait DONE).
+    aws("dynamodb", "resource").Table(TABLE_NAME).put_item(
+        Item={"job_id": job_id, "status": "PENDING", "filename": filename, "submitted_at": now}
+    )
+
+    # 3. Le message en dernier : c'est lui qui déclenche le traitement par le worker.
+    sqs = aws("sqs")
+    queue_url = sqs.get_queue_url(QueueName=QUEUE_NAME)["QueueUrl"]
+    message = {"job_id": job_id, "bucket": BUCKET_NAME, "key": key, "filename": filename, "submitted_at": now}
+    sqs.send_message(QueueUrl=queue_url, MessageBody=json.dumps(message))
+
+    # Métriques comptées seulement quand le job est réellement publié.
+    UPLOADS.inc()
+    UPLOAD_BYTES.observe(len(data))
+    return jsonify(job_id=job_id), 202
 
 
 @app.get("/status/<job_id>")
 def status(job_id):
-    # TODO(api): lire l'item `job_id` dans DynamoDB (get_item) ;
-    #   404 {"error": ...} s'il n'existe pas, sinon 200 avec l'item (passé dans to_json).
-    return jsonify(error="à implémenter"), 501
+    item = aws("dynamodb", "resource").Table(TABLE_NAME).get_item(Key={"job_id": job_id}).get("Item")
+    if item is None:
+        return jsonify(error=f"job {job_id} inconnu"), 404
+    return jsonify(to_json(item))
 
 
 @app.get("/metrics")
