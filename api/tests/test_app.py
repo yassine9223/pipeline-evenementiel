@@ -89,3 +89,40 @@ def test_read_secret_prefers_file(tmp_path, monkeypatch):
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "from-env")
     assert api.read_secret("aws_access_key_id", "AWS_ACCESS_KEY_ID") == "from-file"
     assert api.read_secret("absent", "AWS_ACCESS_KEY_ID") == "from-env"
+
+
+def test_status_returns_the_pending_item(client):
+    job_id = upload(client).get_json()["job_id"]
+    item = client.get(f"/status/{job_id}").get_json()
+    assert item["job_id"] == job_id
+    assert item["filename"] == "hello.txt"
+    assert item["submitted_at"]
+
+
+def test_upload_too_large_is_413_json(client):
+    resp = upload(client, content=b"x" * (10 * 1024 * 1024 + 1))
+    assert resp.status_code == 413
+    assert "error" in resp.get_json()
+
+
+def test_healthz_503_when_bucket_missing(client):
+    boto3.client("s3").delete_bucket(Bucket="uploads")
+    resp = client.get("/healthz")
+    assert resp.status_code == 503
+    assert resp.get_json()["status"] == "error"
+
+
+def test_upload_503_when_queue_missing(client):
+    sqs = boto3.client("sqs")
+    sqs.delete_queue(QueueUrl=sqs.get_queue_url(QueueName="jobs")["QueueUrl"])
+    resp = upload(client)
+    assert resp.status_code == 503
+    assert "error" in resp.get_json()
+
+
+def test_metrics_route_label_is_the_route_template(client):
+    job_id = upload(client).get_json()["job_id"]
+    client.get(f"/status/{job_id}")
+    text = client.get("/metrics").get_data(as_text=True)
+    assert 'route="/status/<job_id>"' in text
+    assert job_id not in text  # pas une série Prometheus par job
